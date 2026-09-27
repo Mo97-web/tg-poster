@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: run: pip install "telethon<2"
+      - run: pip install "telethon<2"
       - run: python poster.py
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
