@@ -20,4 +20,4 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
-          FOLDER_NAME: "Test"   # change to your folder's exact name
+          FOLDER_NAME: "Link"   # change to your folder's exact name
