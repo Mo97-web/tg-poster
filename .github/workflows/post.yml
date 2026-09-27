@@ -2,7 +2,7 @@ name: Post to Telegram folder
 
 on:
   schedule:
-    - cron: "0 */4 * * *"   # every 4 hours (6/day). Use "0 */3 * * *" for every 3 hours (8/day). Times are UTC.
+    - cron: "0 */3 * * *"   # every 4 hours (6/day). Use "0 */3 * * *" for every 3 hours (8/day). Times are UTC.
   workflow_dispatch:         # adds a "Run workflow" button for manual tests
 
 jobs:
