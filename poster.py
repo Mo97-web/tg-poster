@@ -55,7 +55,7 @@ def friendly_reason(e):
         return "slow mode active"
     if "BANNED" in upper or "WRITE_FORBIDDEN" in upper or "RESTRICTED" in upper:
         return "you can't post here right now (banned/restricted/admins only)"
-    return code
+    return f"{code} - {e}"  # full detail for unrecognised errors
 
 
 async def get_folder_peers(client):
@@ -114,7 +114,8 @@ async def main():
     stopped_early = False
 
     for peer in peers:
-        name = "unknown chat"
+        pid = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None) or getattr(peer, "user_id", "?")
+        name = f"unknown chat (id {pid})"
         try:
             entity = await client.get_entity(peer)
             name = chat_name(entity)
@@ -143,7 +144,7 @@ async def main():
             failed.append((name, reason))
             print(f"  FAIL  {name}: {reason}")
 
-        await asyncio.sleep(random.uniform(3, 6))
+        await asyncio.sleep(random.uniform(2, 4))
 
     print("\n========== SUMMARY ==========")
     print(f"Sent:    {len(sent)}")
