@@ -13,7 +13,7 @@ import random
 import sys
 from datetime import datetime, timedelta, timezone
 
-from telethon import TelegramClient, errors, functions, types
+from telethon import TelegramClient, errors, functions, types, utils
 from telethon.sessions import StringSession
 
 API_ID = int(os.environ["TG_API_ID"])
@@ -68,10 +68,33 @@ async def get_folder_peers(client):
             names.append(title)
             if title.strip().casefold() == FOLDER_NAME.casefold():
                 return list(f.pinned_peers) + list(f.include_peers)
-    print(f"Folder '{FOLDER_NAME}' not found. Your folders are:")
-    for n in names:
-        print("   -", n)
+    print(f"Folder '{FOLDER_NAME}' not found. {len(names)} other folders exist - check the exact name in Telegram.")
     sys.exit(1)
+
+
+def peer_key(p):
+    try:
+        return utils.get_peer_id(p)
+    except Exception:
+        return None
+
+
+async def prefetch_entities(client, peers):
+    """Look up all chats in a few batched requests instead of one request per chat.
+    Any chat that can't be batched is simply looked up one by one later, as before."""
+    cache = {}
+    for i in range(0, len(peers), 40):
+        chunk = peers[i:i + 40]
+        try:
+            entities = await client.get_entity(chunk)
+        except Exception as e:
+            print(f"Batch lookup failed for {len(chunk)} chats ({type(e).__name__}) - using one-by-one lookup for them")
+            continue
+        for ent in entities:
+            key = peer_key(ent)
+            if key is not None:
+                cache[key] = ent
+    return cache
 
 
 async def send_summary(client, total, sent, skipped, failed, stopped_early):
@@ -109,7 +132,9 @@ async def main():
         sys.exit("Session is invalid or was logged out - generate a new TG_SESSION")
 
     peers = await get_folder_peers(client)
-    print(f"Folder '{FOLDER_NAME}': {len(peers)} chats\n")
+    print(f"Folder '{FOLDER_NAME}': {len(peers)} chats")
+    cache = await prefetch_entities(client, peers)
+    print(f"Batch lookup: {len(cache)} of {len(peers)} chats\n")
     sent, skipped, failed = [], [], []
     stopped_early = False
 
@@ -117,17 +142,19 @@ async def main():
         pid = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None) or getattr(peer, "user_id", "?")
         name = f"unknown chat (id {pid})"
         try:
-            entity = await client.get_entity(peer)
+            entity = cache.get(peer_key(peer))
+            if entity is None:
+                entity = await client.get_entity(peer)
             name = chat_name(entity)
 
             if any(s in name.casefold() for s in SKIP):
                 skipped.append(name)
-                print(f"  SKIP  {name}  (in skip.txt)")
+                print(f"  SKIP  {label}  (in skip.txt)")
                 continue
 
             await client.send_message(entity, MESSAGE, link_preview=True)
             sent.append(name)
-            print(f"  SENT  {name}")
+            print(f"  SENT  {label}")
 
         except errors.FloodWaitError as e:
             if e.seconds > 120:
@@ -136,13 +163,13 @@ async def main():
                 stopped_early = True
                 break
             failed.append((name, f"flood wait {e.seconds}s - will try again next round"))
-            print(f"  WAIT  {e.seconds}s flood wait at {name}")
+            print(f"  WAIT  {e.seconds}s flood wait at {label}")
             await asyncio.sleep(e.seconds + 5)
 
         except Exception as e:  # any other problem: log it and move on to the next group
             reason = friendly_reason(e)
             failed.append((name, reason))
-            print(f"  FAIL  {name}: {reason}")
+            print(f"  FAIL  {label}: {reason}")
 
         await asyncio.sleep(random.uniform(2, 4))
 
@@ -150,8 +177,9 @@ async def main():
     print(f"Sent:    {len(sent)}")
     print(f"Skipped: {len(skipped)} (skip.txt)")
     print(f"Failed:  {len(failed)}")
-    for name, reason in failed:
-        print(f"   - {name}: {reason}")
+    for _name, reason in failed:
+        print(f"   - {reason[:90]}")
+    print("(group names are in your Telegram Saved Messages summary)")
 
     await send_summary(client, len(peers), sent, skipped, failed, stopped_early)
     await client.disconnect()
