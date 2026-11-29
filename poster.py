@@ -138,7 +138,8 @@ async def main():
     sent, skipped, failed = [], [], []
     stopped_early = False
 
-    for peer in peers:
+    for idx, peer in enumerate(peers, 1):
+        label = f"#{idx}"   # public-safe label for the GitHub log
         pid = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None) or getattr(peer, "user_id", "?")
         name = f"unknown chat (id {pid})"
         try:
