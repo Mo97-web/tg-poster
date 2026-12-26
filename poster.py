@@ -27,12 +27,27 @@ LOCAL_TZ = timezone(timedelta(hours=4))   # UAE time, for the summary timestamp
 with open("message.txt", encoding="utf-8") as f:
     MESSAGE = f.read().strip()
 
-# skip.txt: one group name per line; lines starting with # are ignored
-SKIP = []
+# skip.txt: one entry per line - either a group NAME or a numeric chat ID.
+# Lines starting with # are ignored. IDs may be written as 4300303220 or -1004300303220.
+SKIP = []        # names (matched as text inside the group name)
+SKIP_IDS = set() # numeric chat ids
 if os.path.exists("skip.txt"):
     with open("skip.txt", encoding="utf-8") as f:
-        SKIP = [line.strip().casefold() for line in f
-                if line.strip() and not line.strip().startswith("#")]
+        for line in f:
+            entry = line.split("#")[0].strip() if line.strip().startswith("#") else line.strip()
+            if not entry or line.strip().startswith("#"):
+                continue
+            digits = entry.lstrip("-")
+            if digits.isdigit():
+                if digits.startswith("100") and len(digits) > 10:
+                    digits = digits[3:]          # -100XXXXXXXXXX form -> bare channel id
+                SKIP_IDS.add(int(digits))
+            else:
+                SKIP.append(entry.casefold())
+
+
+def raw_id(peer):
+    return getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None) or getattr(peer, "user_id", None)
 
 
 def folder_title(f):
@@ -72,6 +87,16 @@ async def get_folder_peers(client):
     sys.exit(1)
 
 
+def is_inaccessible(e):
+    """True when we have lost access to the chat itself (private channel, banned, removed, deleted).
+    These don't fix themselves, so the chat is ignored instead of being reported as a failure."""
+    if isinstance(e, (errors.ChannelPrivateError, errors.ChannelInvalidError, errors.PeerIdInvalidError)):
+        return True
+    text = f"{type(e).__name__} {e}".upper()
+    return ("CHANNEL_PRIVATE" in text or "CHANNELPRIVATE" in text
+            or "LACK PERMISSION TO ACCESS" in text or "CHANNEL_INVALID" in text)
+
+
 def peer_key(p):
     try:
         return utils.get_peer_id(p)
@@ -82,22 +107,32 @@ def peer_key(p):
 async def prefetch_entities(client, peers):
     """Look up all chats in a few batched requests instead of one request per chat.
     Any chat that can't be batched is simply looked up one by one later, as before."""
-    cache = {}
+    cache, gone = {}, set()
     for i in range(0, len(peers), 40):
         chunk = peers[i:i + 40]
         try:
             entities = await client.get_entity(chunk)
         except Exception as e:
-            print(f"Batch lookup failed for {len(chunk)} chats ({type(e).__name__}) - using one-by-one lookup for them")
+            print(f"Batch lookup failed for a group of {len(chunk)} chats ({type(e).__name__}) - checking them one by one")
+            for p in chunk:
+                try:
+                    ent = await client.get_entity(p)
+                    key = peer_key(ent)
+                    if key is not None:
+                        cache[key] = ent
+                except Exception as e2:
+                    if is_inaccessible(e2):
+                        gone.add(peer_key(p))
+                    # any other error: leave it for the main loop to try again and report
             continue
         for ent in entities:
             key = peer_key(ent)
             if key is not None:
                 cache[key] = ent
-    return cache
+    return cache, gone
 
 
-async def send_summary(client, total, sent, skipped, failed, stopped_early):
+async def send_summary(client, total, sent, skipped, failed, stopped_early, ignored=0):
     """Replace the previous summary in Saved Messages with this run's summary."""
     lines = [
         f"📊 Poster run - {datetime.now(LOCAL_TZ):%d %b, %I:%M %p} (UAE)",
@@ -109,6 +144,8 @@ async def send_summary(client, total, sent, skipped, failed, stopped_early):
     ]
     for name, reason in failed:
         lines.append(f"   • {name}: {reason}")
+    if ignored:
+        lines.append(f"🚫 {ignored} chat(s) you no longer have access to were ignored")
     if stopped_early:
         lines += ["", "⚠️ Round stopped early - Telegram asked the account to pause."]
     if not sent:
@@ -132,16 +169,23 @@ async def main():
         sys.exit("Session is invalid or was logged out - generate a new TG_SESSION")
 
     peers = await get_folder_peers(client)
-    print(f"Folder '{FOLDER_NAME}': {len(peers)} chats")
-    cache = await prefetch_entities(client, peers)
-    print(f"Batch lookup: {len(cache)} of {len(peers)} chats\n")
+    id_skipped = [p for p in peers if raw_id(p) in SKIP_IDS]
+    peers = [p for p in peers if raw_id(p) not in SKIP_IDS]
+    print(f"Folder '{FOLDER_NAME}': {len(peers) + len(id_skipped)} chats ({len(id_skipped)} skipped by ID)")
+    cache, gone = await prefetch_entities(client, peers)
+    print(f"Batch lookup: {len(cache)} of {len(peers)} chats ({len(gone)} no longer accessible)\n")
+    ignored = 0
     sent, skipped, failed = [], [], []
+    skipped.extend(f"chat id {raw_id(p)}" for p in id_skipped)
     stopped_early = False
 
     for idx, peer in enumerate(peers, 1):
         label = f"#{idx}"   # public-safe label for the GitHub log
         pid = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None) or getattr(peer, "user_id", "?")
         name = f"unknown chat (id {pid})"
+        if peer_key(peer) in gone:
+            ignored += 1
+            continue
         try:
             entity = cache.get(peer_key(peer))
             if entity is None:
@@ -168,6 +212,10 @@ async def main():
             await asyncio.sleep(e.seconds + 5)
 
         except Exception as e:  # any other problem: log it and move on to the next group
+            if is_inaccessible(e):   # lost access to the chat itself: ignore it, don't report it as a failure
+                ignored += 1
+                print(f"  GONE  {label}  (no access - ignored)")
+                continue
             reason = friendly_reason(e)
             failed.append((name, reason))
             print(f"  FAIL  {label}: {reason}")
@@ -178,11 +226,12 @@ async def main():
     print(f"Sent:    {len(sent)}")
     print(f"Skipped: {len(skipped)} (skip.txt)")
     print(f"Failed:  {len(failed)}")
+    print(f"Ignored (no access): {ignored}")
     for _name, reason in failed:
         print(f"   - {reason[:90]}")
     print("(group names are in your Telegram Saved Messages summary)")
 
-    await send_summary(client, len(peers), sent, skipped, failed, stopped_early)
+    await send_summary(client, len(peers), sent, skipped, failed, stopped_early, ignored)
     await client.disconnect()
 
     if not sent:
